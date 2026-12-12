@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -49,6 +50,25 @@ REMOTE_LIST = (
     "new.x86_64\t2:1.0-1.fc45\n"
     "same.x86_64\t1.0-1.fc45\n"
 )
+
+# `rpm -qa --qf '%{NAME}.%{ARCH}\t%{SOURCERPM}\n'` on the booted system, used
+# to turn binary package names into the source names Bodhi knows.
+RPM_QA = (
+    "bash.x86_64\tbash-5.3.0-1.fc45.src.rpm\n"
+    "kernel.x86_64\tkernel-6.17.1-300.fc45.src.rpm\n"
+    "old.noarch\told-1.0-1.fc45.src.rpm\n"
+    "same.x86_64\tsame-1.0-1.fc45.src.rpm\n"
+    "gpg-pubkey.(none)\t(none)\n"
+)
+
+
+def bodhi_update(alias, nvrs, severity="low", cves=(), extra_bugs=()):
+    """One Bodhi update as the /updates/ endpoint returns it."""
+    bugs = [{"bug_id": 1, "title": f"{cve} pkg: a flaw [fedora-all]"}
+            for cve in cves]
+    bugs += [{"bug_id": 2, "title": title} for title in extra_bugs]
+    return {"alias": alias, "type": "security", "severity": severity,
+            "bugs": bugs, "builds": [{"nvr": nvr} for nvr in nvrs]}
 
 # One fake for every external command. It logs its arguments as a JSON line
 # to $MOCK_LOG and behaves according to MOCK_* environment variables.
@@ -80,6 +100,11 @@ elif name == "nix":
     sys.stdout.write(os.environ["MOCK_NIX_OUT"] + "\n")
 elif name == "rpm-ostree":
     sys.stdout.write(read("MOCK_RPMOSTREE_JSON"))
+elif name == "rpm":
+    if os.environ.get("MOCK_RPM_FAIL"):
+        sys.stderr.write("rpmdb: damaged header\n")
+        sys.exit(1)
+    sys.stdout.write(read("MOCK_RPM_QA"))
 elif name == "podman":
     state = os.environ["MOCK_PODMAN_STATE"]
     if args[0] == "run":
@@ -169,12 +194,42 @@ class MockEnv:
 class DiffToolTest(unittest.TestCase):
     def setUp(self):
         self.tool = load_tool()
-        self.mocks = MockEnv(["skopeo", "cosign", "nix", "rpm-ostree"])
+        self.mocks = MockEnv(["skopeo", "cosign", "nix", "rpm-ostree", "rpm"])
         self.addCleanup(self.mocks.cleanup)
         self.local = self.mocks.write("packages.tsv", LOCAL_LIST)
+        self.mocks.env["MOCK_RPM_QA"] = self.mocks.write("rpm-qa.txt", RPM_QA)
         self.set_remote(labels={LABEL: encode(REMOTE_LIST)})
         self.set_booted(
             "ostree-image-signed:docker://ghcr.io/me/cosmic-atomic-nix:latest")
+        # No test reaches the network: Bodhi answers from this list instead.
+        self.bodhi_updates = []
+        self.bodhi_error = None
+        self.bodhi_urls = []
+
+    def fake_bodhi(self, url):
+        """Stand in for http_json: filter, paginate and serve updates."""
+        self.bodhi_urls.append(url)
+        if self.bodhi_error is not None:
+            raise self.bodhi_error
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        wanted = set(query.get("packages", []))
+
+        def keep(update):
+            # Malformed entries are passed through: coping with them is the
+            # tool's job, not the server's.
+            if not isinstance(update, dict):
+                return True
+            return any(str(b.get("nvr", "")).rsplit("-", 2)[0] in wanted
+                       for b in update.get("builds") or []
+                       if isinstance(b, dict))
+
+        matching = [u for u in self.bodhi_updates if keep(u)]
+        rows = int(query["rows_per_page"][0])
+        page = int(query["page"][0])
+        return {"page": page,
+                "pages": max(1, -(-len(matching) // rows)),
+                "total": len(matching),
+                "updates": matching[(page - 1) * rows:page * rows]}
 
     def set_remote(self, labels, digest=DIGEST, created="2026-11-17T04:10:00Z"):
         self.mocks.env["MOCK_SKOPEO_JSON"] = self.mocks.write(
@@ -202,6 +257,7 @@ class DiffToolTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, environ, clear=True), \
                 mock.patch.object(self.tool, "LOCAL_LIST", self.local), \
+                mock.patch.object(self.tool, "http_json", self.fake_bodhi), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = self.tool.main(["cosmic-atomic-nix-diff", *args])
@@ -343,6 +399,198 @@ class DiffToolTest(unittest.TestCase):
         }
         for ref, want in cases.items():
             self.assertEqual(self.tool.repository(ref), want, ref)
+
+    # --- security summary ---------------------------------------------------
+
+    def test_security_summary_counts_advisories_in_the_version_range(self):
+        # bash moves 5.3.0-1 -> 5.3.0-2, kernel 6.17.1 -> 6.17.4. The -1 build
+        # is what the booted system already has and 6.17.5 is newer than the
+        # image, so neither may be counted.
+        self.bodhi_updates = [
+            bodhi_update("FEDORA-1", ["bash-5.3.0-1.fc45"], "urgent",
+                         ["CVE-2026-1111"]),
+            bodhi_update("FEDORA-2", ["bash-5.3.0-2.fc45"], "high",
+                         ["CVE-2026-2222", "CVE-2026-3333"]),
+            bodhi_update("FEDORA-3", ["kernel-6.17.2-300.fc45"], "medium",
+                         ["CVE-2026-4444"]),
+            bodhi_update("FEDORA-4", ["kernel-6.17.4-300.fc45"], "low",
+                         ["CVE-2026-4444"]),  # same CVE, counted once
+            bodhi_update("FEDORA-5", ["kernel-6.17.5-300.fc45"], "urgent",
+                         ["CVE-2026-5555"]),
+        ]
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Security:  3 security updates in 2 packages "
+                      "(1 high, 1 medium, 1 low), 3 CVEs\n", out)
+        self.assertIn("  bash.x86_64 5.3.0-1.fc45 -> 5.3.0-2.fc45"
+                      "  (1 security update, high)\n", out)
+        self.assertIn("  kernel.x86_64 6.17.0-300.fc45, 6.17.1-300.fc45"
+                      " -> 6.17.4-300.fc45  (2 security updates, medium)\n",
+                      out)
+
+    def test_no_security_updates(self):
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Security:  no security updates among the changed "
+                      "packages\n", out)
+        self.assertNotIn("security update,", out)
+
+    def test_only_security_stable_updates_of_the_image_release_are_asked_for(self):
+        self.run_tool()
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.bodhi_urls[0]).query)
+        self.assertEqual(query["type"], ["security"])
+        self.assertEqual(query["status"], ["stable"])
+        self.assertEqual(query["releases"], ["F45"])
+        # Source names, not the binary name.arch from the package list, and
+        # only the packages that actually changed.
+        self.assertEqual(sorted(query["packages"]), ["bash", "kernel"])
+
+    def test_source_names_come_from_the_rpm_database(self):
+        self.local = self.mocks.write(
+            "sub-local.tsv", "glibc-common.x86_64\t2.42-1.fc45\n")
+        self.set_remote(labels={LABEL: encode(
+            "glibc-common.x86_64\t2.42-2.fc45\n")})
+        self.mocks.write("rpm-qa.txt",
+                         "glibc-common.x86_64\tglibc-2.42-1.fc45.src.rpm\n")
+        self.bodhi_updates = [bodhi_update("FEDORA-9", ["glibc-2.42-2.fc45"],
+                                           "medium", ["CVE-2026-7777"])]
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.bodhi_urls[0]).query)
+        self.assertEqual(query["packages"], ["glibc"])
+        self.assertIn("Security:  1 security update in 1 package "
+                      "(1 medium), 1 CVE\n", out)
+
+    def test_without_rpm_the_arch_suffix_is_dropped(self):
+        code, out, err = self.run_tool(env={"MOCK_RPM_FAIL": "1"})
+        self.assertEqual(code, 0, err)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.bodhi_urls[0]).query)
+        self.assertEqual(sorted(query["packages"]), ["bash", "kernel"])
+
+    def test_failed_lookup_never_reports_a_clean_result(self):
+        self.bodhi_error = OSError("Name or service not known")
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Security:  not checked (bodhi lookup failed: "
+                      "Name or service not known)\n", out)
+        self.assertIn("Changed (2):", out)  # the diff still prints
+
+    def test_lookup_failure_is_never_fatal(self):
+        self.bodhi_error = RuntimeError("boom\x1b[2J")
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertIn("Security:  not checked (", out)
+        self.assertNotIn("\x1b", out + err)
+        self.assertIn("Changed (2):", out)
+
+    def test_no_cve_skips_the_lookup(self):
+        self.bodhi_updates = [bodhi_update("FEDORA-2", ["bash-5.3.0-2.fc45"])]
+        code, out, err = self.run_tool("--no-cve")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.bodhi_urls, [])
+        self.assertNotIn("Security:", out)
+        self.assertIn("Changed (2):", out)
+        self.assertIn("  bash.x86_64 5.3.0-1.fc45 -> 5.3.0-2.fc45\n", out)
+
+    def test_no_cve_with_an_explicit_image(self):
+        code, _, err = self.run_tool("--no-cve", "ghcr.io/me/other:testing")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.mocks.calls("skopeo")[0][-1],
+                         "docker://ghcr.io/me/other:testing")
+        self.assertEqual(self.bodhi_urls, [])
+
+    def test_unchanged_image_asks_nothing(self):
+        self.set_remote(labels={LABEL: encode(LOCAL_LIST)})
+        self.run_tool()
+        self.assertEqual(self.bodhi_urls, [])
+
+    def test_pagination(self):
+        self.bodhi_updates = [
+            bodhi_update(f"FEDORA-{i}", [f"bash-5.3.0-2.fc45"])
+            for i in range(3)
+        ]
+        with mock.patch.object(self.tool, "BODHI_ROWS", 1):
+            code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.bodhi_urls), 3)
+        self.assertIn("Security:  3 security updates in 1 package (3 low)\n",
+                      out)
+
+    def test_request_budget_marks_the_result_incomplete(self):
+        self.bodhi_updates = [
+            bodhi_update("FEDORA-1", ["bash-5.3.0-2.fc45"], "high"),
+            bodhi_update("FEDORA-2", ["kernel-6.17.4-300.fc45"], "low"),
+        ]
+        with mock.patch.object(self.tool, "BODHI_PACKAGES", 1), \
+                mock.patch.object(self.tool, "BODHI_REQUESTS", 1):
+            code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.bodhi_urls), 1)
+        self.assertIn("Security:  at least 1 security update in 1 package "
+                      "(1 high); lookup cut short", out)
+
+    def test_hostile_bodhi_answer_is_ignored_or_escaped(self):
+        self.bodhi_updates = [
+            {"alias": "FEDORA-\x1b[2J", "severity": "high",
+             "builds": [{"nvr": "bash-5.3.0-2.fc45"}], "bugs": []},
+            {"alias": "FEDORA-OK", "severity": "\x1b[2Jcritical",
+             "builds": [{"nvr": "bash-5.3.0-2.fc45"},
+                        {"nvr": "evil\x1b[2J-1-1"}, {"nvr": 7}, "not a dict"],
+             "bugs": [{"title": "CVE-2026-0001 x"}, "not a dict", None]},
+            "not a dict",
+        ]
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("\x1b", out + err)
+        # The escaped alias is dropped, the bad severity falls back, and the
+        # malformed NVRs never match a package.
+        self.assertIn("Security:  1 security update in 1 package "
+                      "(1 unspecified), 1 CVE\n", out)
+
+    def test_cve_ids_are_only_taken_from_bug_titles_that_have_them(self):
+        self.bodhi_updates = [
+            bodhi_update("FEDORA-1", ["bash-5.3.0-2.fc45"], "high",
+                         extra_bugs=["bash-5.3.0 is broken"]),
+        ]
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        # A security update with no CVE in its bugs still counts as one.
+        self.assertIn("Security:  1 security update in 1 package (1 high)\n",
+                      out)
+
+    def test_unknown_release_is_not_looked_up(self):
+        self.local = self.mocks.write("el-local.tsv", "a.x86_64\t1.0-1.el9\n")
+        self.set_remote(labels={LABEL: encode("a.x86_64\t1.0-2.el9\n")})
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.bodhi_urls, [])
+        self.assertIn("Security:  not checked (cannot tell which Fedora "
+                      "release the image is)\n", out)
+
+    def test_rpmvercmp(self):
+        cases = [
+            ("1.0", "1.0", 0), ("1.0", "1.1", -1), ("1.1", "1.0", 1),
+            ("1.0", "1.0.1", -1), ("2.0", "10.0", -1), ("1.0a", "1.0", 1),
+            ("1.0~rc1", "1.0", -1), ("1.0~rc1", "1.0~rc2", -1),
+            ("1.0^", "1.0", 1), ("1.0^1", "1.0^2", -1), ("007", "7", 0),
+            ("1.fc45", "1.fc45", 0), ("a", "1", -1), ("1b", "1", 1),
+        ]
+        for a, b, want in cases:
+            self.assertEqual(self.tool.rpmvercmp(a, b), want, (a, b))
+            self.assertEqual(self.tool.rpmvercmp(b, a), -want, (b, a))
+
+    def test_evr_cmp_and_newest(self):
+        self.assertEqual(
+            self.tool.evr_cmp("8.21.0-9.fc45", "8.21.0-13.fc45"), -1)
+        self.assertEqual(self.tool.evr_cmp("2:1.0-1.fc45", "1:9.0-1.fc45"), 1)
+        # Bodhi reports plain NVRs, so an epoch with no counterpart is ignored.
+        self.assertEqual(self.tool.evr_cmp("2:1.0-1.fc45", "1.0-1.fc45"), 0)
+        self.assertEqual(
+            self.tool.newest(["6.17.0-300.fc45", "6.17.1-300.fc45"]),
+            "6.17.1-300.fc45")
 
     # --- errors ----------------------------------------------------------
 

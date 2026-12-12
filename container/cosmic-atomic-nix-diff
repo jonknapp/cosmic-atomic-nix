@@ -8,7 +8,7 @@ the same list, gzipped and base64-encoded, into an image label. The label is
 part of the image config, so `skopeo inspect` reads it with a few kilobytes of
 download instead of pulling the image.
 
-Usage: cosmic-atomic-nix-diff [IMAGE]
+Usage: cosmic-atomic-nix-diff [--no-cve] [IMAGE]
 
 IMAGE defaults to the image the booted deployment follows. It can be given as
 `ghcr.io/owner/repo:tag`, `docker://...`, or an rpm-ostree reference such as
@@ -21,6 +21,20 @@ built with `nix build nixpkgs#cosign` (the first run downloads nixpkgs and
 cosign, later runs reuse the Nix store). A failed verification is an error
 and no diff is shown. If cosign can be found neither way, the diff is shown,
 marked NOT VERIFIED.
+
+For every changed package the Fedora Bodhi API is then asked which stable
+security updates moved it from the booted version to the one in the new
+image, and the counts and severities are summarised (`--no-cve` skips this).
+Advisories are looked up live rather than recorded at build time because the
+booted deployment can be any number of images behind, so the range to cover
+is only known on the host; advisories also gain CVEs and change severity
+after the build that shipped them. The lookup never blocks the diff: if it
+cannot be completed the diff is printed with `Security: not checked`.
+
+This is an advisory count, not a vulnerability scan. It says that the updates
+which moved these packages were flagged security, not that the booted system
+is exploitable. When the package list is NOT VERIFIED the summary is just as
+untrustworthy as the list it is derived from.
 """
 
 import base64
@@ -31,6 +45,10 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 
 # Must match LABEL in scripts/add-package-label.sh.
@@ -54,6 +72,28 @@ LINE_RE = re.compile(
     r"(?P<evr>(?:[0-9]+:)?[A-Za-z0-9._+^~]+-[A-Za-z0-9._+^~]+)"
 )
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+# Bodhi lists one update per source package build, so binary package names
+# from the list (bash.x86_64, kernel-core.x86_64) have to be mapped to their
+# source name first.
+BODHI_URL = "https://bodhi.fedoraproject.org/updates/"
+BODHI_TIMEOUT = 10        # seconds per request
+BODHI_DEADLINE = 30       # seconds for the whole lookup
+BODHI_PACKAGES = 20       # source names per request (they are OR'ed)
+BODHI_ROWS = 100          # Bodhi's maximum
+BODHI_REQUESTS = 12       # hard cap, so a huge rebase cannot stall the diff
+# A forged label cannot reach these, but Bodhi's own answers are only
+# TLS-trusted, so anything taken from them is checked against a fixed
+# vocabulary or a strict pattern before it is used.
+SEVERITIES = ("unspecified", "low", "medium", "high", "urgent")
+NVR_RE = re.compile(
+    r"(?P<name>[A-Za-z0-9._+^~-]+)-"
+    r"(?P<evr>[A-Za-z0-9._+^~]+-[A-Za-z0-9._+^~]+)"
+)
+CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}")
+DIST_RE = re.compile(r"\.fc([0-9]+)\b")
+SRPM_RE = re.compile(r"(?P<name>[A-Za-z0-9._+^~-]+)-"
+                     r"[A-Za-z0-9._+^~]+-[A-Za-z0-9._+^~]+\.src\.rpm")
 
 
 def clean(text):
@@ -211,7 +251,279 @@ def verify(ref, digest):
     return None
 
 
+def rpmvercmp(a, b):
+    """Compare two version or release strings the way rpm does.
+
+    Alphanumeric runs are compared segment by segment, digits numerically and
+    letters alphabetically, with separators skipped. `~` sorts before
+    everything (pre-releases) and `^` after a plain end of string.
+    """
+    if a == b:
+        return 0
+    i = j = 0
+    while i < len(a) or j < len(b):
+        while i < len(a) and not (a[i].isalnum() or a[i] in "~^"):
+            i += 1
+        while j < len(b) and not (b[j].isalnum() or b[j] in "~^"):
+            j += 1
+
+        at = a[i] if i < len(a) else ""
+        bt = b[j] if j < len(b) else ""
+        if at == "~" or bt == "~":
+            if at != "~":
+                return 1
+            if bt != "~":
+                return -1
+            i += 1
+            j += 1
+            continue
+        if at == "^" or bt == "^":
+            # `^` is greater than the end of the string, less than anything else.
+            if not at:
+                return -1
+            if not bt:
+                return 1
+            if at != "^":
+                return 1
+            if bt != "^":
+                return -1
+            i += 1
+            j += 1
+            continue
+        if not at or not bt:
+            break
+
+        start_i, start_j = i, j
+        if at.isdigit():
+            while i < len(a) and a[i].isdigit():
+                i += 1
+            while j < len(b) and b[j].isdigit():
+                j += 1
+            # A numeric segment always wins over an alphabetic one.
+            if start_j == j:
+                return 1
+            seg_a = a[start_i:i].lstrip("0") or "0"
+            seg_b = b[start_j:j].lstrip("0") or "0"
+            if len(seg_a) != len(seg_b):
+                return 1 if len(seg_a) > len(seg_b) else -1
+        else:
+            while i < len(a) and a[i].isalpha():
+                i += 1
+            while j < len(b) and b[j].isalpha():
+                j += 1
+            if start_j == j:
+                return -1
+            seg_a = a[start_i:i]
+            seg_b = b[start_j:j]
+        if seg_a != seg_b:
+            return 1 if seg_a > seg_b else -1
+    if i >= len(a) and j >= len(b):
+        return 0
+    return 1 if i < len(a) else -1
+
+
+def split_evr(evr):
+    """`2:1.0-3.fc45` -> ('2', '1.0', '3.fc45'); no epoch gives ''."""
+    epoch, _, rest = evr.rpartition(":")
+    version, _, release = rest.rpartition("-")
+    return epoch, version, release
+
+
+def evr_cmp(a, b):
+    """Compare two EVRs. Epochs are only compared when both sides have one.
+
+    Bodhi reports builds as plain NVRs, so an epoch from the package list has
+    no counterpart to compare against.
+    """
+    epoch_a, version_a, release_a = split_evr(a)
+    epoch_b, version_b, release_b = split_evr(b)
+    if epoch_a and epoch_b:
+        result = rpmvercmp(epoch_a, epoch_b)
+        if result:
+            return result
+    return rpmvercmp(version_a, version_b) or rpmvercmp(release_a, release_b)
+
+
+def newest(evrs):
+    """The highest EVR of a package listed more than once (e.g. kernel)."""
+    best = evrs[0]
+    for evr in evrs[1:]:
+        if evr_cmp(evr, best) > 0:
+            best = evr
+    return best
+
+
+def source_names(names):
+    """Map binary package names (with .arch) to their source package name.
+
+    Bodhi only knows source packages, so glibc-common.x86_64 has to become
+    glibc. `rpm -q` on the booted system is authoritative and every changed
+    package is installed there; without it, the arch suffix is dropped and the
+    name used as-is, which is right for the majority of packages and only
+    costs some advisories for subpackages.
+    """
+    try:
+        out = subprocess.run(
+            ["rpm", "-qa", "--qf", "%{NAME}.%{ARCH}\t%{SOURCERPM}\n"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        return {n: n.rpartition(".")[0] or n for n in names}
+    installed = {}
+    for line in out.splitlines():
+        binary, _, srpm = line.partition("\t")
+        match = SRPM_RE.fullmatch(srpm)
+        if match:
+            installed[binary] = match["name"]
+    return {n: installed.get(n) or n.rpartition(".")[0] or n for n in names}
+
+
+def http_json(url):
+    """GET a JSON document. Raises OSError or ValueError on failure."""
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/json",
+                      "User-Agent": "cosmic-atomic-nix-diff"})
+    with urllib.request.urlopen(request, timeout=BODHI_TIMEOUT) as response:
+        return json.loads(response.read(BODHI_ROWS * 64 * 1024).decode())
+
+
+def bodhi_builds(sources, release):
+    """Stable security updates for `sources` in `release`.
+
+    Returns (builds, reason). `builds` maps a source name to a list of
+    (evr, alias, severity, cves) tuples; `reason` is None when every page was
+    read, otherwise why the answer is incomplete.
+    """
+    builds = {}
+    deadline = time.monotonic() + BODHI_DEADLINE
+    sent = 0
+    batches = [sorted(sources)[i:i + BODHI_PACKAGES]
+               for i in range(0, len(sources), BODHI_PACKAGES)]
+    for batch in batches:
+        page = 1
+        while True:
+            if sent >= BODHI_REQUESTS:
+                return builds, "lookup cut short, too many packages changed"
+            if time.monotonic() > deadline:
+                return builds, "lookup cut short, bodhi too slow"
+            query = [("type", "security"), ("status", "stable"),
+                     ("releases", release), ("rows_per_page", str(BODHI_ROWS)),
+                     ("page", str(page))]
+            # urlencode quotes the names, which come from the package list.
+            query += [("packages", name) for name in batch]
+            try:
+                data = http_json(BODHI_URL + "?" + urllib.parse.urlencode(query))
+                sent += 1
+                pages = int(data.get("pages", 1))
+                updates = data["updates"]
+                if not isinstance(updates, list):
+                    raise TypeError("updates is not a list")
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                return builds, f"bodhi lookup failed: {clean(e)[:120]}"
+            for update in updates:
+                collect_update(update, builds)
+            if page >= pages:
+                break
+            page += 1
+    return builds, None
+
+
+def collect_update(update, builds):
+    """Add one Bodhi update's builds to `builds`, ignoring anything odd."""
+    if not isinstance(update, dict):
+        return
+    alias = update.get("alias")
+    if not isinstance(alias, str) or not alias.isprintable():
+        return
+    severity = update.get("severity")
+    if severity not in SEVERITIES:
+        severity = "unspecified"
+    cves = set()
+    for bug in update.get("bugs") or []:
+        if isinstance(bug, dict):
+            cves.update(CVE_RE.findall(str(bug.get("title", ""))))
+    for build in update.get("builds") or []:
+        if not isinstance(build, dict):
+            continue
+        match = NVR_RE.fullmatch(str(build.get("nvr", "")))
+        if match:
+            builds.setdefault(match["name"], []).append(
+                (match["evr"], alias, severity, cves))
+
+
+def security_summary(changed, local, remote):
+    """Count the security updates each changed package moved through.
+
+    Returns (per_package, totals, reason). `per_package` maps a package name
+    to (number of advisories, highest severity); `totals` is (advisories,
+    packages, {severity: count}, CVE ids).
+    """
+    sources = source_names(changed)
+    releases = {}
+    for name in changed:
+        match = DIST_RE.search(remote[name])
+        if match:
+            releases[match[1]] = releases.get(match[1], 0) + 1
+    if not releases:
+        return {}, (0, 0, {}, set()), \
+            "cannot tell which Fedora release the image is"
+    release = "F" + max(releases, key=releases.get)
+
+    builds, reason = bodhi_builds(set(sources.values()), release)
+
+    per_package = {}
+    matched = {}
+    for name in changed:
+        from_evr = newest(local[name].split(", "))
+        to_evr = newest(remote[name].split(", "))
+        hits = [(alias, severity, cves)
+                for evr, alias, severity, cves in builds.get(sources[name], ())
+                if evr_cmp(from_evr, evr) < 0 and evr_cmp(evr, to_evr) <= 0]
+        if not hits:
+            continue
+        aliases = {alias for alias, _, _ in hits}
+        worst = max((severity for _, severity, _ in hits), key=SEVERITIES.index)
+        per_package[name] = (len(aliases), worst)
+        for alias, severity, cves in hits:
+            matched[alias] = (severity, cves)
+
+    by_severity = {}
+    cve_ids = set()
+    for severity, cves in matched.values():
+        by_severity[severity] = by_severity.get(severity, 0) + 1
+        cve_ids.update(cves)
+    totals = (len(matched), len(per_package), by_severity, cve_ids)
+    return per_package, totals, reason
+
+
+def format_summary(totals, reason):
+    """The one-line `Security:` summary.
+
+    An incomplete lookup never reports a clean result: with nothing found it
+    is `not checked`, and with partial results the count is a lower bound.
+    """
+    advisories, packages, by_severity, cve_ids = totals
+    if not advisories:
+        return f"not checked ({reason})" if reason else \
+            "no security updates among the changed packages"
+    levels = ", ".join(f"{by_severity[s]} {s}"
+                       for s in reversed(SEVERITIES) if by_severity.get(s))
+    text = (f"{'at least ' if reason else ''}"
+            f"{advisories} security update{'' if advisories == 1 else 's'}"
+            f" in {packages} package{'' if packages == 1 else 's'}")
+    if levels:
+        text += f" ({levels})"
+    if cve_ids:
+        text += f", {len(cve_ids)} CVE{'' if len(cve_ids) == 1 else 's'}"
+    return f"{text}; {reason}" if reason else text
+
+
 def main(argv):
+    argv = list(argv)
+    cve = True
+    if "--no-cve" in argv[1:]:
+        argv.remove("--no-cve")
+        cve = False
     if len(argv) > 2 or (len(argv) == 2 and argv[1] in ("-h", "--help")):
         print(__doc__.strip())
         return 0 if len(argv) == 2 else 2
@@ -255,6 +567,22 @@ def main(argv):
     unverified = verify(ref, digest)
     remote = parse(decode_label(encoded), f"{LABEL} label")
 
+    changed = sorted(n for n in local.keys() & remote.keys()
+                     if local[n] != remote[n])
+    removed = sorted(local.keys() - remote.keys())
+    added = sorted(remote.keys() - local.keys())
+
+    # Looked up before the header is printed, so the summary can sit with the
+    # rest of the image information. A failure only costs the summary.
+    security, summary = {}, None
+    if cve and changed:
+        try:
+            security, totals, reason = security_summary(changed, local, remote)
+            summary = format_summary(totals, reason)
+        # Deliberately broad: a summary is never worth failing the diff over.
+        except Exception as e:
+            summary = f"not checked ({clean(e)[:120]})"
+
     print(f"Image:     {clean(ref)}")
     print(f"Digest:    {digest}")
     print(f"Created:   {clean(info.get('Created', 'unknown'))}")
@@ -266,11 +594,8 @@ def main(argv):
         if ref.startswith("docker://"):
             print(f"           check with: cosign verify --key {COSIGN_KEY} "
                   f"{clean(repository(ref))}@{digest}")
-
-    changed = sorted(n for n in local.keys() & remote.keys()
-                     if local[n] != remote[n])
-    removed = sorted(local.keys() - remote.keys())
-    added = sorted(remote.keys() - local.keys())
+    if summary:
+        print(f"Security:  {summary}")
 
     if not (changed or removed or added):
         print("No package changes.")
@@ -279,7 +604,12 @@ def main(argv):
     if changed:
         print(f"Changed ({len(changed)}):")
         for n in changed:
-            print(f"  {n} {local[n]} -> {remote[n]}")
+            line = f"  {n} {local[n]} -> {remote[n]}"
+            if n in security:
+                count, severity = security[n]
+                line += (f"  ({count} security update"
+                         f"{'' if count == 1 else 's'}, {severity})")
+            print(line)
     if removed:
         print(f"Removed ({len(removed)}):")
         for n in removed:

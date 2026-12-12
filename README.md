@@ -189,11 +189,15 @@ protection rule for `main`.
 ## Tests
 
 `tests/test_package_diff.py` covers `cosmic-atomic-nix-diff` and
-`scripts/add-package-label.sh`. `skopeo`, `cosign`, `rpm-ostree` and `podman`
-are replaced by fake commands, so no network, registry or container runtime is
-needed. The tests cover:
+`scripts/add-package-label.sh`. `skopeo`, `cosign`, `rpm-ostree`, `rpm` and
+`podman` are replaced by fake commands and the Bodhi lookup is answered from a
+fixture, so no network, registry or container runtime is needed. The tests
+cover:
 
 - the package diff output, including install-only packages like `kernel`;
+- the security summary: rpm version comparison, counting only advisories
+  within the booted-to-image range, source name mapping, pagination, the
+  request budget, and that a failed lookup never reports a clean result;
 - which image is inspected and that cosign verifies exactly the inspected
   digest, before the label is decoded;
 - the safety checks: failed signatures, gzip bombs, malformed or truncated
@@ -335,6 +339,7 @@ On the host:
 ```sh
 cosmic-atomic-nix-diff                              # the image the booted deployment follows
 cosmic-atomic-nix-diff ghcr.io/OWNER/REPO:latest    # or any tag
+cosmic-atomic-nix-diff --no-cve                     # skip the security lookup
 ```
 
 It compares the booted deployment's `packages.tsv` with the label of the
@@ -343,6 +348,57 @@ manifest and config are downloaded. Packages layered locally with
 `rpm-ostree install` are not in either list. Images built before this feature
 have no label and the tool says so. If the booted deployment is pinned to a
 digest, pass a tag.
+
+```
+Image:     docker://ghcr.io/OWNER/REPO:latest
+Digest:    sha256:...
+Created:   2026-12-12T01:31:47Z
+Signature: verified with /etc/pki/containers/cosign.pub
+Security:  6 security updates in 2 packages (3 high, 2 medium, 1 low), 17 CVEs
+Changed (2):
+  curl.x86_64 8.21.0-9.fc45 -> 8.21.0-13.fc45  (3 security updates, medium)
+  unbound.x86_64 1.26.0-1.fc45 -> 1.26.3-1.fc45  (3 security updates, high)
+```
+
+### Security updates
+
+The `Security:` line answers "would upgrading fix security issues?". For
+every changed package the tool asks the [Bodhi](https://bodhi.fedoraproject.org)
+API which *stable security* updates for that package's source name exist in
+the image's Fedora release, and counts the ones whose build is newer than the
+booted version and no newer than the version in the image. Severities come
+from the advisories, CVE ids from their bugs.
+
+Counting the whole range matters: a package that moves `curl-8.21.0-9` ->
+`curl-8.21.0-13` passed through three separate advisories, and looking only
+at the final build would report 2 CVEs instead of 15.
+
+- **Why live, and not recorded in the image at build time.** The booted
+  deployment can be any number of images behind, so the range to cover is
+  only known on the host; a label could only ever describe one build against
+  the one before it, and the intermediate images' tags are overwritten on
+  every push. Advisories are also edited after the build that shipped them:
+  CVEs get attached and severities revised later.
+- **Cost.** Source names are batched 20 to a request (they are OR'ed), so a
+  normal diff is one or two requests of a few kilobytes. A huge rebase stops
+  at 12 requests or 30 seconds.
+- **It never blocks the diff.** Any failure, timeout, or unknown distribution
+  prints `Security: not checked (reason)` and the package diff follows as
+  usual. A lookup that was cut short reports `at least N security updates`,
+  never a clean result. The exit code does not change.
+- **Binary vs. source names.** Bodhi only knows source packages, so
+  `rpm -q` on the booted system maps `glibc-common.x86_64` to `glibc`.
+  Without `rpm` the arch suffix is dropped and the name used as-is, which is
+  right for most packages and only costs some advisories for subpackages.
+- **Trust.** Unlike the package list, Bodhi's answer is only TLS-trusted, so
+  severities are checked against a fixed vocabulary, build NVRs and CVE ids
+  against strict patterns, and everything printed is escaped. Package names
+  are URL-encoded on the way out. When the package list is `NOT VERIFIED`,
+  the summary derived from it is just as untrustworthy.
+
+This is an advisory count, not a vulnerability scan: it says the updates that
+moved these packages were flagged security, not that the booted system is
+exploitable.
 
 The label comes from the registry and is treated as untrusted:
 

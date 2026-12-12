@@ -74,8 +74,9 @@
 
       # The same tests in the build sandbox:
       #   nix flake check -L
-      # External commands (skopeo, cosign, rpm-ostree, podman) are faked, so
-      # this needs no network or containers. Nix caches a passing result and
+      # External commands (skopeo, cosign, rpm-ostree, rpm, podman) are faked
+      # and the Bodhi lookup is answered from a fixture, so this needs no
+      # network or containers. Nix caches a passing result and
       # only reruns when container/, scripts/, tests/ or flake.lock change;
       # use `nix run .#test` to always run. Only files tracked by git are
       # visible here: `git add` new tests.
