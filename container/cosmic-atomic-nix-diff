@@ -28,8 +28,12 @@ image, and the counts and severities are summarised (`--no-cve` skips this).
 Advisories are looked up live rather than recorded at build time because the
 booted deployment can be any number of images behind, so the range to cover
 is only known on the host; advisories also gain CVEs and change severity
-after the build that shipped them. The lookup never blocks the diff: if it
-cannot be completed the diff is printed with `Security: not checked`.
+after the build that shipped them. The query is bounded to updates pushed
+since the booted deployment was built, which is the only period that can
+contain an advisory the new image fixes and keeps the answer small enough to
+arrive in a second or two. The lookup never blocks the diff: if it cannot be
+completed the diff is printed with `Security: not checked`, and a batch of
+packages that fails costs only its own advisories.
 
 This is an advisory count, not a vulnerability scan. It says that the updates
 which moved these packages were flagged security, not that the booted system
@@ -77,11 +81,22 @@ DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # from the list (bash.x86_64, kernel-core.x86_64) have to be mapped to their
 # source name first.
 BODHI_URL = "https://bodhi.fedoraproject.org/updates/"
-BODHI_TIMEOUT = 10        # seconds per request
-BODHI_DEADLINE = 30       # seconds for the whole lookup
+BODHI_TIMEOUT = 20        # seconds per request
+BODHI_DEADLINE = 60       # seconds for the whole lookup
 BODHI_PACKAGES = 20       # source names per request (they are OR'ed)
 BODHI_ROWS = 100          # Bodhi's maximum
-BODHI_REQUESTS = 12       # hard cap, so a huge rebase cannot stall the diff
+# Bodhi spends about a quarter second per update it returns, so the cost of a
+# request is set by how many updates match, not by how many packages were
+# asked about. BODHI_MARGIN is what keeps that number small; the deadline,
+# not this cap, is the real limit on a huge rebase.
+BODHI_REQUESTS = 24
+BODHI_RETRIES = 1         # extra attempts for a connection error
+BODHI_BACKOFF = 0.5       # seconds before retrying
+# How far before the booted image was built to still ask about. An update
+# that moved a package past the version the booted image has must have been
+# pushed after that image was composed; the margin absorbs the lag between
+# the compose and the build.
+BODHI_MARGIN = 30 * 86400
 # A forged label cannot reach these, but Bodhi's own answers are only
 # TLS-trusted, so anything taken from them is checked against a fixed
 # vocabulary or a strict pattern before it is used.
@@ -154,6 +169,49 @@ def booted_image_ref():
                     "pass IMAGE explicitly")
             return ref
     die("no booted deployment found; pass IMAGE explicitly")
+
+
+def booted_timestamp():
+    """When the booted deployment was built, as unix time, or None.
+
+    This only bounds the Bodhi query, so every failure is non-fatal and ends
+    up asking for more than necessary rather than stopping the lookup. A
+    timestamp in the future (a skewed clock) is unusable, because it would
+    exclude every real update and make the image look clean.
+    """
+    try:
+        out = subprocess.run(
+            ["rpm-ostree", "status", "--booted", "--json"],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        deployments = json.loads(out).get("deployments", [])
+    except (OSError, subprocess.CalledProcessError, ValueError,
+            AttributeError, UnicodeDecodeError):
+        return None
+    if not isinstance(deployments, list):
+        return None
+    for dep in deployments:
+        if isinstance(dep, dict) and dep.get("booted"):
+            stamp = dep.get("timestamp")
+            if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+                return stamp if 0 < stamp <= time.time() else None
+            return None
+    return None
+
+
+def bodhi_window():
+    """The `pushed_since` bound for the lookup, or None to ask for all of it.
+
+    Without it Bodhi has to serialise every stable security update the
+    release ever had for those packages (about 1.5 MB and 26 seconds for 20
+    packages), which is far more than any request timeout allows. Bounded to
+    the booted image's build date the same query returns in a second or two.
+    """
+    stamp = booted_timestamp()
+    if stamp is None:
+        return None
+    return time.strftime("%Y-%m-%d %H:%M:%S",
+                         time.gmtime(max(0, stamp - BODHI_MARGIN)))
 
 
 def parse(text, source):
@@ -387,45 +445,100 @@ def http_json(url):
         return json.loads(response.read(BODHI_ROWS * 64 * 1024).decode())
 
 
-def bodhi_builds(sources, release):
+class Budget:
+    """The request and time limits shared by one lookup."""
+
+    def __init__(self):
+        self.deadline = time.monotonic() + BODHI_DEADLINE
+        self.left = BODHI_REQUESTS
+
+    def spend(self):
+        """Count one request, or return False if it must not be sent.
+
+        A request is only started when the deadline can still absorb a full
+        timeout, so a slow answer cannot overrun the budget it was checked
+        against.
+        """
+        if self.exhausted() or time.monotonic() + BODHI_TIMEOUT > self.deadline:
+            return False
+        self.left -= 1
+        return True
+
+    def exhausted(self):
+        return self.left <= 0
+
+    def reason(self):
+        return ("lookup cut short, too many packages changed"
+                if self.exhausted() else "lookup cut short, bodhi too slow")
+
+
+def bodhi_page(url, budget):
+    """GET one page of updates. Returns (data, reason), one of them None.
+
+    A connection error is retried once because it usually costs nothing. A
+    timeout is not: repeating a query that was already too slow would only
+    spend the deadline that the remaining packages still need.
+    """
+    reason = None
+    for attempt in range(BODHI_RETRIES + 1):
+        if not budget.spend():
+            return None, reason or budget.reason()
+        try:
+            data = http_json(url)
+            if not isinstance(data.get("updates"), list):
+                raise TypeError("updates is not a list")
+            return data, None
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            reason = f"bodhi lookup failed: {clean(e)[:120]}"
+            if isinstance(e, TimeoutError):
+                break
+            if attempt < BODHI_RETRIES:
+                time.sleep(BODHI_BACKOFF)
+    return None, reason
+
+
+def bodhi_builds(sources, release, since=None):
     """Stable security updates for `sources` in `release`.
 
     Returns (builds, reason). `builds` maps a source name to a list of
     (evr, alias, severity, cves) tuples; `reason` is None when every page was
     read, otherwise why the answer is incomplete.
+
+    A batch that fails is given up on rather than ending the lookup, so one
+    slow or broken answer costs its own packages instead of all of them.
     """
     builds = {}
-    deadline = time.monotonic() + BODHI_DEADLINE
-    sent = 0
+    budget = Budget()
+    reason = None
     batches = [sorted(sources)[i:i + BODHI_PACKAGES]
                for i in range(0, len(sources), BODHI_PACKAGES)]
     for batch in batches:
+        if budget.exhausted():
+            return builds, reason or budget.reason()
         page = 1
         while True:
-            if sent >= BODHI_REQUESTS:
-                return builds, "lookup cut short, too many packages changed"
-            if time.monotonic() > deadline:
-                return builds, "lookup cut short, bodhi too slow"
             query = [("type", "security"), ("status", "stable"),
                      ("releases", release), ("rows_per_page", str(BODHI_ROWS)),
                      ("page", str(page))]
+            if since:
+                query.append(("pushed_since", since))
             # urlencode quotes the names, which come from the package list.
             query += [("packages", name) for name in batch]
-            try:
-                data = http_json(BODHI_URL + "?" + urllib.parse.urlencode(query))
-                sent += 1
-                pages = int(data.get("pages", 1))
-                updates = data["updates"]
-                if not isinstance(updates, list):
-                    raise TypeError("updates is not a list")
-            except (OSError, ValueError, KeyError, TypeError) as e:
-                return builds, f"bodhi lookup failed: {clean(e)[:120]}"
-            for update in updates:
+            data, failed = bodhi_page(
+                BODHI_URL + "?" + urllib.parse.urlencode(query), budget)
+            if failed:
+                reason = failed
+                break
+            for update in data["updates"]:
                 collect_update(update, builds)
+            try:
+                pages = int(data.get("pages", 1))
+            except (TypeError, ValueError):
+                pages = 1
             if page >= pages:
                 break
             page += 1
-    return builds, None
+    return builds, reason
 
 
 def collect_update(update, builds):
@@ -469,7 +582,8 @@ def security_summary(changed, local, remote):
             "cannot tell which Fedora release the image is"
     release = "F" + max(releases, key=releases.get)
 
-    builds, reason = bodhi_builds(set(sources.values()), release)
+    builds, reason = bodhi_builds(set(sources.values()), release,
+                                  bodhi_window())
 
     per_package = {}
     matched = {}

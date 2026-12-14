@@ -197,7 +197,9 @@ cover:
 - the package diff output, including install-only packages like `kernel`;
 - the security summary: rpm version comparison, counting only advisories
   within the booted-to-image range, source name mapping, pagination, the
-  request budget, and that a failed lookup never reports a clean result;
+  request budget, the `pushed_since` window and its fallbacks, that one
+  failed batch does not abandon the others, and that a failed lookup never
+  reports a clean result;
 - which image is inspected and that cosign verifies exactly the inspected
   digest, before the label is decoded;
 - the safety checks: failed signatures, gzip bombs, malformed or truncated
@@ -379,13 +381,29 @@ at the final build would report 2 CVEs instead of 15.
   the one before it, and the intermediate images' tags are overwritten on
   every push. Advisories are also edited after the build that shipped them:
   CVEs get attached and severities revised later.
-- **Cost.** Source names are batched 20 to a request (they are OR'ed), so a
-  normal diff is one or two requests of a few kilobytes. A huge rebase stops
-  at 12 requests or 30 seconds.
+- **Cost.** Bodhi spends roughly a quarter second per update it returns, so
+  what a request costs is set by how many advisories match, not by how many
+  packages it asks about. The query is therefore bounded with `pushed_since`
+  to 30 days before the booted deployment was built (its `timestamp` from
+  `rpm-ostree status`): an update that moved a package past the version the
+  booted image already has must have been pushed after that image was
+  composed, and the margin absorbs the lag between the compose and the
+  build. For 20 packages on F43 that is the difference between 95 updates,
+  1.5 MB and 26 seconds and 3 updates, 55 KB and 1.7 seconds. Unbounded, the
+  first request alone outlasts any sensible timeout, which is what used to
+  make the summary fail with a read timeout every time. If the timestamp
+  cannot be read, or the clock is skewed so it lands in the future, the
+  bound is dropped and the lookup falls back to the whole history. Source
+  names are batched 20 to a request (they are OR'ed), and a huge rebase
+  stops at 24 requests or 60 seconds.
 - **It never blocks the diff.** Any failure, timeout, or unknown distribution
   prints `Security: not checked (reason)` and the package diff follows as
   usual. A lookup that was cut short reports `at least N security updates`,
-  never a clean result. The exit code does not change.
+  never a clean result. The exit code does not change. Failures are per
+  batch: if one request fails the remaining packages are still looked up, and
+  the partial count is reported with the reason. A connection error is
+  retried once; a timeout is not, since repeating a query that was already
+  too slow only spends the deadline the other packages need.
 - **Binary vs. source names.** Bodhi only knows source packages, so
   `rpm -q` on the booted system maps `glibc-common.x86_64` to `glibc`.
   Without `rpm` the arch suffix is dropped and the name used as-is, which is

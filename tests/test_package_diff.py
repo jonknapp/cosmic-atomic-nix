@@ -37,6 +37,11 @@ CONTAINERFILE = os.path.join(ROOT, "container", "Containerfile")
 DIGEST = "sha256:" + "a" * 64
 LABEL = "io.github.cosmic-atomic-nix.packages"
 
+# When the booted deployment was built, and the `pushed_since` bound that
+# gives the Bodhi query: BODHI_MARGIN (30 days) earlier.
+BOOTED_TIMESTAMP = 1794268800  # 2026-11-10 00:00:00 UTC
+BOOTED_WINDOW = "2026-10-11 00:00:00"
+
 LOCAL_LIST = (
     "bash.x86_64\t5.3.0-1.fc45\n"
     "kernel.x86_64\t6.17.0-300.fc45\n"
@@ -204,11 +209,18 @@ class DiffToolTest(unittest.TestCase):
         # No test reaches the network: Bodhi answers from this list instead.
         self.bodhi_updates = []
         self.bodhi_error = None
+        # Raised by the first requests, one entry each, then exhausted; None
+        # lets a request through. Used to fail some requests but not others.
+        self.bodhi_errors = []
         self.bodhi_urls = []
 
     def fake_bodhi(self, url):
         """Stand in for http_json: filter, paginate and serve updates."""
         self.bodhi_urls.append(url)
+        if self.bodhi_errors:
+            error = self.bodhi_errors.pop(0)
+            if error is not None:
+                raise error
         if self.bodhi_error is not None:
             raise self.bodhi_error
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
@@ -236,12 +248,15 @@ class DiffToolTest(unittest.TestCase):
             "skopeo.json",
             json.dumps({"Digest": digest, "Created": created, "Labels": labels}))
 
-    def set_booted(self, ref):
+    def set_booted(self, ref, timestamp=BOOTED_TIMESTAMP):
+        booted = {"booted": True, "container-image-reference": ref}
+        if timestamp is not None:
+            booted["timestamp"] = timestamp
         self.mocks.env["MOCK_RPMOSTREE_JSON"] = self.mocks.write(
             "status.json", json.dumps({"deployments": [
                 {"booted": False,
                  "container-image-reference": "ostree-image-signed:docker://x/old:1"},
-                {"booted": True, "container-image-reference": ref},
+                booted,
             ]}))
 
     def run_tool(self, *args, cosign=True, nix=True, env=None):
@@ -300,7 +315,11 @@ class DiffToolTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.mocks.calls("skopeo")[0][-1],
                          "docker://ghcr.io/me/other:testing")
-        self.assertEqual(self.mocks.calls("rpm-ostree"), [])
+        # rpm-ostree is only read to date the booted system for the security
+        # window, never to choose the image. With --no-cve it is not run at
+        # all, which test_no_cve_with_an_explicit_image checks.
+        self.assertEqual(self.mocks.calls("rpm-ostree"),
+                         [["rpm-ostree", "status", "--booted", "--json"]])
 
     def test_no_changes(self):
         self.set_remote(labels={LABEL: encode(LOCAL_LIST)})
@@ -531,6 +550,74 @@ class DiffToolTest(unittest.TestCase):
         self.assertEqual(len(self.bodhi_urls), 1)
         self.assertIn("Security:  at least 1 security update in 1 package "
                       "(1 high); lookup cut short", out)
+
+    def test_the_lookup_is_bounded_by_the_booted_build_date(self):
+        # Without this bound Bodhi returns the release's whole security
+        # history for every package asked about, which cannot arrive inside
+        # any sensible timeout.
+        self.run_tool()
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.bodhi_urls[0]).query)
+        self.assertEqual(query["pushed_since"], [BOOTED_WINDOW])
+
+    def test_without_a_booted_timestamp_the_whole_history_is_asked_for(self):
+        self.set_booted(
+            "ostree-image-signed:docker://ghcr.io/me/cosmic-atomic-nix:latest",
+            timestamp=None)
+        self.bodhi_updates = [bodhi_update("FEDORA-1", ["bash-5.3.0-2.fc45"],
+                                           "high")]
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.bodhi_urls[0]).query)
+        self.assertNotIn("pushed_since", query)
+        # Slower, but still a complete answer.
+        self.assertIn("Security:  1 security update in 1 package (1 high)\n",
+                      out)
+
+    def test_a_timestamp_in_the_future_is_ignored(self):
+        # A skewed clock must not shrink the window to nothing and make the
+        # image look clean.
+        self.set_booted(
+            "ostree-image-signed:docker://ghcr.io/me/cosmic-atomic-nix:latest",
+            timestamp=int(time.time()) + 86400)
+        self.run_tool()
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.bodhi_urls[0]).query)
+        self.assertNotIn("pushed_since", query)
+
+    def test_a_timed_out_batch_does_not_abandon_the_others(self):
+        self.bodhi_updates = [
+            bodhi_update("FEDORA-1", ["bash-5.3.0-2.fc45"], "high"),
+            bodhi_update("FEDORA-2", ["kernel-6.17.4-300.fc45"], "low"),
+        ]
+        self.bodhi_errors = [TimeoutError("The read operation timed out")]
+        with mock.patch.object(self.tool, "BODHI_PACKAGES", 1):
+            code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        # Two requests: the timed-out batch is not retried, because the query
+        # was already too slow, and kernel is still asked about after bash
+        # failed.
+        self.assertEqual(len(self.bodhi_urls), 2)
+        self.assertIn("packages=bash", self.bodhi_urls[0])
+        self.assertIn("packages=kernel", self.bodhi_urls[1])
+        self.assertIn("Security:  at least 1 security update in 1 package "
+                      "(1 low); bodhi lookup failed: "
+                      "The read operation timed out\n", out)
+        self.assertIn("Changed (2):", out)
+
+    def test_a_connection_error_is_retried_once(self):
+        self.bodhi_updates = [
+            bodhi_update("FEDORA-1", ["bash-5.3.0-2.fc45"], "high")]
+        self.bodhi_errors = [OSError("connection reset by peer")]
+        with mock.patch.object(self.tool, "BODHI_BACKOFF", 0):
+            code, out, err = self.run_tool()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.bodhi_urls), 2)
+        self.assertEqual(self.bodhi_urls[0], self.bodhi_urls[1])
+        # The retry succeeded, so the result is complete.
+        self.assertIn("Security:  1 security update in 1 package (1 high)\n",
+                      out)
 
     def test_hostile_bodhi_answer_is_ignored_or_escaped(self):
         self.bodhi_updates = [
