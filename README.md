@@ -241,8 +241,10 @@ nix flake check -L          # sandboxed, as CI does; cached (see below)
 `nix run .#test` works from any directory inside the repo and also sees
 untracked files. Arguments after `--` go to `python3 -m unittest`.
 
-`nix flake check` runs the same script on a copy of the tracked files in
-`container/`, `scripts/` and `tests/`. Nix caches a passing result, so it only
+`nix flake check` runs the same program — the check in `flake.nix` calls
+`self.apps.<system>.test.program`, so there is one runner and the two cannot
+drift apart — on a copy of the tracked files in `container/`, `scripts/` and
+`tests/`. Nix caches a passing result, so it only
 reruns when those files, `flake.lock` or the check in `flake.nix` change; a
 second run with nothing changed succeeds immediately and prints no test
 output. New files are invisible to it until you `git add` them. CI starts with

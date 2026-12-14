@@ -67,12 +67,16 @@
       apps = forAllSystems (pkgs: {
         test = {
           type = "app";
-          program = "${testRunner pkgs}/bin/cosmic-atomic-nix-test";
+          program = pkgs.lib.getExe (testRunner pkgs);
           meta.description = "Run shellcheck and the Python tests on the working copy";
         };
       });
 
-      # The same tests in the build sandbox:
+      # `nix flake check` runs the very same program as `nix run .#test`: the
+      # check calls self.apps.<system>.test.program, so there is one runner
+      # and the two cannot drift apart. Only what it is pointed at differs --
+      # a sandboxed copy of the git-tracked files rather than your working
+      # copy:
       #   nix flake check -L
       # External commands (skopeo, cosign, rpm-ostree, rpm, podman) are faked
       # and the Bodhi lookup is answered from a fixture, so this needs no
@@ -95,7 +99,7 @@
             }
             ''
               cd "$src"
-              ${pkgs.lib.getExe (testRunner pkgs)}
+              ${self.apps.${pkgs.stdenv.hostPlatform.system}.test.program}
               touch "$out"
             '';
       });
