@@ -1,4 +1,9 @@
-FROM quay.io/fedora-ostree-desktops/cosmic-atomic:45
+# Pinned by the caller to the digest that was checked with `cosign verify`
+# (scripts/build.sh and .github/workflows/publish.yml). The `:45` default is
+# only for ad-hoc `podman build container/`; a tag is mutable, so building it
+# resolves a second time and may not be what was verified.
+ARG BASE_IMAGE=quay.io/fedora-ostree-desktops/cosmic-atomic:45
+FROM ${BASE_IMAGE}
 
 # Install Nix from Fedora's RPMs. The packages provide the daemon units,
 # nixbld users (sysusers), nix.conf with flakes, and tmpfiles for

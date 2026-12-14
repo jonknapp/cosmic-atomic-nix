@@ -5,3 +5,15 @@ updates:
     directory: /
     schedule:
       interval: weekly
+
+  # flake.lock pins nixpkgs, which is where cosign comes from.
+  # --no-update-lock-file in the workflows stops it drifting silently; this
+  # keeps it current.
+  # Dependabot moves the input forward within the branch it already follows
+  # (nixos-unstable) and does not rewrite the ref in flake.nix. Version
+  # updates only: there is no OSV data for nixpkgs, so a flake input is never
+  # bumped as a security update.
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly

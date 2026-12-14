@@ -155,27 +155,48 @@ the containers stack reads OCI 1.1 referring artifacts.
 - Runs daily at 04:00 UTC and on demand (`workflow_dispatch`). It has no
   `pull_request` trigger on purpose: nothing from a fork ever runs with the
   `packages: write` token or the signing key. Do not add `pull_request_target`.
-- `--pull=always` rebuilds on the newest `cosmic-atomic:45` base each run. The
-  base image is pulled with the runner's default (accept-anything) policy, so
-  whatever Fedora's `fedora-ostree-desktops` account publishes is trusted and
-  signed as-is; the signature attests "built by this CI", not "unchanged from
-  Fedora".
+- Rebuilds on the newest `cosmic-atomic:45` base each run, but pins it: the
+  tag is resolved to a digest once, that digest is checked with `cosign verify`
+  against `container/quay-fedora-ostree-desktops.pub`, and only then pulled and
+  built with `--pull=never`. Verifying the tag and letting the build resolve
+  `:45` a second time would check one image and build another, since the tag is
+  mutable and upstream republishes it; podman on the runner enforces no
+  signature policy of its own, so this step is the only check there is. The
+  signature still attests "built by this CI", and now also "from a base image
+  signed by Fedora's unofficial Atomic Desktops CI".
 - Installs Nix and builds `.#cosign` from the flake, so the cosign binary is
   the one `flake.lock` pins — the same one `nix develop` gives you locally.
   The store path comes from cache.nixos.org and is signature-checked by Nix.
-- Runs `nix flake check` (see "Tests") before building.
+- Runs `nix flake check` (see "Tests") before building. Nix commands pass
+  `--no-update-lock-file`, so a `flake.lock` that does not already pin every
+  input fails the run instead of silently re-resolving the `nixos-unstable`
+  branch named in `flake.nix`.
 - Checks that the private key matches `container/cosign.pub` and that the
   policy inside the image requires a signature for exactly `IMAGE_REPO`
   before anything is pushed.
 - Adds the package list label (see "Checking package changes before
-  upgrading") before the push, so the signature covers it.
+  upgrading") before the push, so the signature covers it. This step and the
+  policy check read a file out of the freshly built image, which means running
+  the image's own code on the runner; both use `--network=none`, since neither
+  needs the network.
+- Logs in to GHCR only once everything local is done, immediately before the
+  push. Nothing earlier needs the registry — the base image comes from Quay,
+  and the build, label and policy steps are local — so the token is not on
+  disk while the steps above run code from the image. (`cosign login` writes
+  `~/.docker/config.json` and warns that credentials are unencrypted; that is
+  expected on an ephemeral runner.)
 - Pushes to `ghcr.io/<owner>/<repo>`, signs the pushed digest, uploads the
   signature to Rekor, and verifies it.
-- Actions are pinned to commit SHAs and Dependabot (`.github/dependabot.yml`)
-  opens PRs to bump them; review the diff of the action, not just the version,
-  before merging. The secrets live in the `release` environment (see above).
-- The job needs `bash` (`${VAR,,}` and `<(...)`) and `jq`, both present on
-  `ubuntu-latest`.
+- Actions are pinned to commit SHAs. Dependabot (`.github/dependabot.yml`)
+  opens PRs to bump them and to move `flake.lock` forward within the branch
+  its inputs already follow; review the diff of the action, not just the
+  version, before merging. Note that the `nix` ecosystem does version updates
+  only — there is no OSV data for nixpkgs, so a CVE in cosign will not trigger
+  a security update. The secrets live in the `release` environment (see above).
+- Both jobs set `timeout-minutes`, so a hung step cannot keep the signing key
+  alive for the six-hour default.
+- The job needs `bash` (`${VAR,,}` and `<(...)`), `jq` and `skopeo`, all
+  present on `ubuntu-latest`.
 
 `.github/workflows/test.yml` runs the tests and shellcheck (`nix flake
 check`, see "Tests") on every push, every pull request, and on demand. It is
@@ -229,21 +250,30 @@ an empty store, so it always runs the tests.
 
 ## Building locally
 
-`build.sh` calls `cosign` from `PATH`, so run it inside the dev shell:
+`build.sh` calls `cosign` and `skopeo` from `PATH`, so run it inside the dev
+shell:
 
 ```sh
-nix develop                 # cosign on PATH
+nix develop                 # cosign and skopeo on PATH
 sudo podman login ghcr.io   # once, for the push
 cosign login ghcr.io        # once, for signing
 IMAGE_REPO=ghcr.io/OWNER/REPO scripts/build.sh
 ```
 
-`build.sh` builds, pushes, signs the pushed digest, and prints the rebase
-command. `podman` runs under `sudo` so the image lands in root's container
-storage, which is where `rpm-ostree` looks for `containers-storage:` images;
-`rpm-ostree` itself does not need `sudo` (it authorizes through polkit).
+`build.sh` verifies the base image, builds, pushes, signs the pushed digest,
+and prints the rebase command. `podman` runs under `sudo` so the image lands in
+root's container storage, which is where `rpm-ostree` looks for
+`containers-storage:` images; `rpm-ostree` itself does not need `sudo` (it
+authorizes through polkit).
 
-To build without pushing or signing (only `container/cosign.pub` is needed):
+The base image is pinned exactly as CI does it: the `:45` tag is resolved to a
+digest, checked against `container/quay-fedora-ostree-desktops.pub`, then
+pulled and built with `--pull=never`. Set `BASE_REPO` or `BASE_TAG` to build on
+something else; the signature check is not optional, so an unsigned base fails
+the build.
+
+To build without pushing or signing (only `container/cosign.pub` is needed —
+the base image is still verified):
 
 ```sh
 IMAGE_REPO=ghcr.io/OWNER/REPO scripts/build.sh --no-push
@@ -456,8 +486,8 @@ reviewed. To install exactly what was checked, rebase to the printed digest:
 ```
 .github/workflows/publish.yml # daily + on-demand build, push, sign
 .github/workflows/test.yml   # tests + shellcheck on push and pull request
-.github/dependabot.yml       # PRs to bump the SHA-pinned actions
-flake.nix                    # cosign from nixpkgs, test checks (nix flake check)
+.github/dependabot.yml       # PRs to bump pinned actions and flake.lock
+flake.nix                    # cosign + skopeo from nixpkgs, test checks (nix flake check)
 container/
   Containerfile              # image definition
   cosign.pub                 # trusted public key (generated, committed)
@@ -469,7 +499,7 @@ container/
   nix-tmpfiles.conf          # store/profile/gcroots directories
   cosmic-atomic-nix-diff     # host tool: package diff vs. a newer image
 scripts/
-  build.sh                   # build, push, sign locally
+  build.sh                   # verify base, build, push, sign locally
   add-package-label.sh       # copy packages.tsv into an image label
 tests/
   test_package_diff.py       # diff tool + label script tests (mocked externals)

@@ -24,7 +24,10 @@ image="$1"
 workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT
 
-podman run --rm "${image}" cat "${list_path}" > "${workdir}/packages.tsv"
+# --network=none: this runs the image's own code (from the upstream base) just
+# to read one file, on a machine that may hold registry or signing credentials.
+# Nothing here needs the network.
+podman run --rm --network=none "${image}" cat "${list_path}" > "${workdir}/packages.tsv"
 if [[ ! -s "${workdir}/packages.tsv" ]]; then
   echo "${image} has an empty ${list_path}" >&2
   exit 1

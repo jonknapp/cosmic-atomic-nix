@@ -21,6 +21,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # Pinned to the same commit SHAs as publish.yml; Dependabot bumps both.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,6 +34,9 @@ jobs:
           extra_nix_config: experimental-features = nix-command flakes
 
       # Runs tests/test_package_diff.py and shellcheck on scripts/ in the Nix
-      # sandbox (see `checks` in flake.nix).
+      # sandbox (see `checks` in flake.nix). --no-update-lock-file fails the
+      # run if flake.lock does not pin every input, rather than silently
+      # resolving the `nixos-unstable` branch in flake.nix to whatever is
+      # current.
       - name: Run tests and shellcheck
-        run: nix flake check -L
+        run: nix flake check --no-update-lock-file -L

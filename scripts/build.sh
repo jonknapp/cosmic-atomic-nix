@@ -35,8 +35,39 @@ if [[ "${push}" -eq 1 && ! -f cosign.key ]]; then
   exit 1
 fi
 
+# Both are needed to verify the base image below, even with --no-push.
+for tool in cosign skopeo; do
+  if ! command -v "${tool}" >/dev/null; then
+    echo "${tool} is not on PATH. Run this from 'nix develop'." >&2
+    exit 1
+  fi
+done
+
+# Check the upstream base image is signed by Fedora's unofficial Atomic
+# Desktops CI before building on it, exactly as CI does. The tag is resolved
+# to a digest once and the build is pinned to it: verifying the tag and then
+# letting the build resolve the tag again would check one image and build
+# another, because the tag is mutable and upstream republishes it.
+#
+# The digest is taken from the raw manifest the tag points to, which is what
+# cosign resolves a tag to. `podman image inspect --format '{{.Digest}}'` is
+# not used: for a multi-arch tag it can report the per-platform manifest
+# rather than the manifest list the signature is attached to.
+base_repo="${BASE_REPO:-quay.io/fedora-ostree-desktops/cosmic-atomic}"
+base_tag="${BASE_TAG:-45}"
+base_digest="sha256:$(skopeo inspect --raw "docker://${base_repo}:${base_tag}" \
+  | sha256sum | cut -d' ' -f1)"
+base_pinned="${base_repo}@${base_digest}"
+cosign verify --key container/quay-fedora-ostree-desktops.pub "${base_pinned}"
+
+# Pull the verified digest itself, into root storage where the build runs.
+sudo podman pull "${base_pinned}"
+
 # sudo is needed so rpm-ostree can use the image from root's container storage.
-sudo podman build --pull=always \
+# --pull=never: base_pinned was just pulled and verified, so pulling again
+# here could only replace it with something unverified.
+sudo podman build --pull=never \
+  --build-arg "BASE_IMAGE=${base_pinned}" \
   --build-arg "IMAGE_REPO=${image_repo}" \
   -t "${image}" container/
 
