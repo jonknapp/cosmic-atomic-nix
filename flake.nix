@@ -100,14 +100,16 @@
             '';
       });
 
-      # Puts cosign on PATH so scripts/build.sh can call it, and the test
-      # tools so the tests can also be run by hand:
+      # Puts cosign and skopeo on PATH so scripts/build.sh can call them (it
+      # verifies the base image signature before building), and the test tools
+      # so the tests can also be run by hand:
       #   nix develop
       #   python3 -m unittest discover -s tests -v
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
             pkgs.cosign
+            pkgs.skopeo
             pkgs.python3
             pkgs.shellcheck
           ];
